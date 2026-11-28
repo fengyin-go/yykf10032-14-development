@@ -137,7 +137,9 @@ def flow_meter_to_energy_alarm(meter_entry: dict[str, Any]) -> dict[str, Any] | 
 
     前提：meter_reading 状态已变为「已审核」
     触发：异常标记字段非空
-    产物：energy_usage 中关联设备记录标记异常
+    产物：energy_usage 中关联设备记录标记异常；
+          若该设备本期能耗已正式签认/已报审，不覆盖已签认内容，
+          迟到异常以「异常跟进」形式挂到记录上，供主管从本期继续处理。
     """
     if meter_entry.get("status") != "已审核":
         return None
@@ -146,16 +148,16 @@ def flow_meter_to_energy_alarm(meter_entry: dict[str, Any]) -> dict[str, Any] | 
     if not abnormal_tag:
         return None
 
-    # 在能耗分析中查找关联设备编号的记录
+    # 在能耗分析中查找关联设备编号的记录：取该设备最新一期（id 最大），
+    # 迟到异常跟进的是本期记录，历史期次不回溯改写。
     meter_device = str(meter_entry.get("仪表编号", ""))
     energy_rows = store.rows("energy_usage")
 
-    # 查找匹配设备编号的能耗记录
     matched = None
     for row in energy_rows:
         if str(row.get("设备编号", "")) == meter_device:
-            matched = row
-            break
+            if matched is None or int(row.get("id", 0)) > int(matched.get("id", 0)):
+                matched = row
 
     if matched is None:
         # 没有匹配记录，创建一条新的能耗报警记录
@@ -178,12 +180,51 @@ def flow_meter_to_energy_alarm(meter_entry: dict[str, Any]) -> dict[str, Any] | 
         energy_rows.append(alarm_entry)
         return alarm_entry
 
+    # 已正式签认/已报审：迟到异常不冲掉已签认用量与当时的抄录依据，
+    # 追加「异常跟进」作为本期更正事项，主管可继续处理当前签认或接下更正。
+    if matched.get("status") in ("已签认", "已报审"):
+        followups = matched.setdefault("异常跟进", [])
+        followups.append({
+            "抄表ID": meter_entry.get("id"),
+            "批次": str(meter_entry.get("审核批次", "")),
+            "异常标记": abnormal_tag,
+            "时间": datetime.now().isoformat(timespec="seconds"),
+            "状态": "待处理",
+        })
+        matched["abnormal"] = True
+        matched["pending"] = True
+        return matched
+
     # 更新匹配记录
     matched["同比变化"] = f"仪表异常报警：{abnormal_tag}"
     matched["备注说明"] = f"由仪表抄录 {meter_entry.get('id')} 异常标记自动联动"
     matched["abnormal"] = True
     matched["pending"] = True
     return matched
+
+
+def accepted_reading_basis(device_no: str) -> list[dict[str, Any]]:
+    """能耗分析从批量审核的逐笔回执中，读取该设备已受理的抄表依据。
+
+    批次回执是唯一事实来源：同一批次重发不会让成功项重复出现，
+    因此这里汇总的依据天然幂等。
+    """
+    device_no = str(device_no or "").strip()
+    if not device_no:
+        return []
+    basis: list[dict[str, Any]] = []
+    for batch in store.list_batches():
+        if batch.get("module") != "meter_reading":
+            continue
+        for receipt in batch.get("receipts", {}).values():
+            if receipt.get("result") != "accepted":
+                continue
+            if str(receipt.get("仪表编号", "")) != device_no:
+                continue
+            item = receipt.get("依据")
+            if item:
+                basis.append(dict(item))
+    return basis
 
 
 # =============================================================================

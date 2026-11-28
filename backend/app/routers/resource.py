@@ -8,9 +8,18 @@ from typing import Any
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 
-from app.schemas import ActionPayload, ActionResult, EntryPayload, PageResult
+from app.schemas import (
+    ActionPayload,
+    ActionResult,
+    BatchReviewPayload,
+    BatchReviewResult,
+    CorrectPayload,
+    EntryPayload,
+    PageResult,
+)
 from app.services import service_for
 from app.services.data_flow import DATA_FLOWS
+from app.store import store
 
 router = APIRouter(prefix="/api", tags=["业务资源"])
 
@@ -97,6 +106,49 @@ def run_action(module: str, entry_id: int, payload: ActionPayload) -> ActionResu
     service = require_service(module)
     entry, message = service.run_action(entry_id, payload.action.strip())
     return ActionResult(ok=entry is not None, message=message, entry=entry)
+
+
+# ======== 仪表抄录：批量审核与改值续办 ========
+
+@router.post("/meter_reading/batch-review", response_model=BatchReviewResult)
+def batch_review_meter_readings(payload: BatchReviewPayload) -> BatchReviewResult:
+    """批量审核抄表：多选待审核抄表一次提交，逐笔出具回执。
+
+    同一 batch_id 重发时，已受理成功项不重复受理。
+    """
+    service = require_service("meter_reading")
+    receipts, message = service.batch_review(payload.batch_id, payload.entry_ids)
+    return BatchReviewResult(
+        ok=bool(receipts),
+        message=message,
+        batch_id=payload.batch_id,
+        receipts=receipts,
+    )
+
+
+@router.get("/meter_reading/batches/{batch_id}", response_model=dict)
+def get_meter_reading_batch(batch_id: str) -> dict[str, Any]:
+    """查询批次回执：能耗分析与抄表详情页据此核对受理依据。"""
+    require_service("meter_reading")
+    batch = store.get_batch(batch_id)
+    if batch is None:
+        raise HTTPException(status_code=404, detail=f"批次 {batch_id} 不存在")
+    return {
+        "batch_id": batch["batch_id"],
+        "module": batch["module"],
+        "action": batch["action"],
+        "created_at": batch["created_at"],
+        "receipts": list(batch["receipts"].values()),
+    }
+
+
+@router.post("/meter_reading/{entry_id}/correct", response_model=ActionResult)
+def correct_meter_reading(entry_id: int, payload: CorrectPayload) -> ActionResult:
+    """抄表详情页改值续办：沿原批项修正读数后重新审核，返回本笔新回执。"""
+    service = require_service("meter_reading")
+    receipt, message = service.correct_and_review(entry_id, payload.values, payload.batch_id)
+    return ActionResult(ok=receipt is not None and receipt.get("result") == "accepted",
+                        message=message, entry=receipt)
 
 
 # ======== 跨模块数据流接口 ========

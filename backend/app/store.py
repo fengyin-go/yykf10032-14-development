@@ -14,6 +14,9 @@ class Store:
         self._tables: dict[str, list[dict[str, Any]]] = {
             name: [dict(row) for row in rows] for name, rows in SEED_ROWS.items()
         }
+        # 批量业务（如批量审核抄表）的批次台账：batch_id -> 批次记录（含逐笔回执）。
+        # 独立于业务表存放，避免污染模块清单与概览统计。
+        self._batches: dict[str, dict[str, Any]] = {}
 
     def module_names(self) -> list[str]:
         return sorted(self._tables)
@@ -26,6 +29,21 @@ class Store:
             if int(row.get("id", 0)) == entry_id:
                 return row
         return None
+
+    # ======== 批次台账 ========
+
+    def get_batch(self, batch_id: str) -> dict[str, Any] | None:
+        return self._batches.get(batch_id)
+
+    def save_batch(self, batch_id: str, record: dict[str, Any]) -> dict[str, Any]:
+        self._batches[batch_id] = record
+        return record
+
+    def list_batches(self) -> list[dict[str, Any]]:
+        return list(self._batches.values())
+
+    def reset_batches(self) -> None:
+        self._batches.clear()
 
     def overview(self) -> dict[str, object]:
         modules: list[dict[str, object]] = []

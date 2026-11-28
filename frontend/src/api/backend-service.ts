@@ -1,6 +1,13 @@
 import { request } from './client'
 import { moduleMeta } from '@/data/modules'
-import type { ActionResult, EntryRow, OverviewResult, PageResult } from '@/data/types'
+import type {
+  ActionResult,
+  BatchReviewResult,
+  EntryRow,
+  MeterBatch,
+  OverviewResult,
+  PageResult,
+} from '@/data/types'
 
 export { moduleMeta }
 
@@ -11,6 +18,12 @@ export async function listEntries(
   const query = new URLSearchParams(filters).toString()
   const response = await request(`/api/${key}?${query}`)
   if (!response.ok) throw new Error('业务数据读取失败')
+  return await response.json()
+}
+
+export async function fetchEntry(key: string, id: number): Promise<EntryRow> {
+  const response = await request(`/api/${key}/${id}`)
+  if (!response.ok) throw new Error('单据详情读取失败')
   return await response.json()
 }
 
@@ -33,6 +46,38 @@ export async function runAction(
   const response = await request(`/api/${key}/${id}/actions`, {
     method: 'POST',
     body: JSON.stringify({ action }),
+  })
+  return await response.json()
+}
+
+/** 批量审核抄表：多选待审核抄表一次提交，返回逐笔回执 */
+export async function batchReviewMeterReadings(
+  batchId: string,
+  entryIds: number[],
+): Promise<BatchReviewResult> {
+  const response = await request('/api/meter_reading/batch-review', {
+    method: 'POST',
+    body: JSON.stringify({ batch_id: batchId, entry_ids: entryIds }),
+  })
+  return await response.json()
+}
+
+/** 查询批次回执：抄表详情页与能耗分析据此核对受理依据 */
+export async function fetchMeterBatch(batchId: string): Promise<MeterBatch> {
+  const response = await request(`/api/meter_reading/batches/${encodeURIComponent(batchId)}`)
+  if (!response.ok) throw new Error('批次回执读取失败')
+  return await response.json()
+}
+
+/** 抄表详情页改值续办：沿原批项修正读数后重新审核 */
+export async function correctMeterReading(
+  id: number,
+  values: Record<string, string>,
+  batchId?: string,
+): Promise<ActionResult> {
+  const response = await request(`/api/meter_reading/${id}/correct`, {
+    method: 'POST',
+    body: JSON.stringify({ values, batch_id: batchId ?? null }),
   })
   return await response.json()
 }

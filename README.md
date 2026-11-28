@@ -77,3 +77,15 @@ npm run dev
 - 每个模块在 `backend/app/services/<模块>.py` 中维护领域逻辑。
 - 列表接口统一返回 `{ items, total, page, size }`，动作接口统一返回 `{ ok, message }`。
 - 状态流转只允许在 `app/services` 里改，路由层不做业务判断。
+
+## 仪表抄录批量审核
+
+仪表抄录支持多选待审核抄表一次提交批量审核，逐笔出具回执：
+
+- `POST /api/meter_reading/batch-review`：body 为 `{ batch_id, entry_ids }`，返回 `{ ok, message, batch_id, receipts }`。
+  错误读数（本次小于上次、非数值）只拒绝本笔；同一 `batch_id` 重发时，已受理成功项不重复受理。
+- `GET /api/meter_reading/batches/{batch_id}`：查询批次逐笔回执，能耗分析据此读取受理后的抄表依据。
+- `POST /api/meter_reading/{entry_id}/correct`：抄表详情页沿原批项改值续办，body 为 `{ values, batch_id? }`。
+
+能耗分析签认能耗时从批次回执固化受理抄表依据（`签认依据`）；已签认记录遇到迟到异常时，
+异常以 `异常跟进` 挂上记录而不覆盖已签认内容，主管可继续处理当前签认或申报异常接下本期更正。

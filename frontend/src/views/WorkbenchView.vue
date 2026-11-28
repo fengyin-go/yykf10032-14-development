@@ -6,6 +6,24 @@
         <p class="page-desc">{{ meta.desc }}</p>
       </div>
       <div class="page-actions">
+        <template v-if="isMeterReading">
+          <label class="batch-id-field">
+            <span>批次号</span>
+            <input v-model="batchIdInput" data-testid="batch-id" placeholder="批次号" />
+          </label>
+          <button class="btn ghost" data-testid="new-batch" type="button" @click="regenBatchId">
+            新批次
+          </button>
+          <button
+            class="btn primary"
+            data-testid="batch-review"
+            type="button"
+            :disabled="!selectedIds.length || batchSubmitting"
+            @click="submitBatchReview"
+          >
+            {{ batchSubmitting ? '提交中…' : `批量审核抄表${selectedIds.length ? `（${selectedIds.length}）` : ''}` }}
+          </button>
+        </template>
         <button class="btn primary" data-testid="open-create" type="button" @click="openCreate">
           登记{{ meta.entity }}
         </button>
@@ -40,6 +58,14 @@
     <table class="data-table">
       <thead>
         <tr>
+          <th v-if="isMeterReading" class="select-col">
+            <input
+              type="checkbox"
+              data-testid="select-all"
+              :checked="allPendingSelected"
+              @change="toggleSelectAll"
+            />
+          </th>
           <th v-for="column in meta.fields" :key="column">{{ column }}</th>
           <th>当前状态</th>
           <th>可执行动作</th>
@@ -47,6 +73,15 @@
       </thead>
       <tbody>
         <tr v-for="row in rows" :key="String(row.id)" :data-testid="`row-${row.id}`" :data-status="String(row.status)">
+          <td v-if="isMeterReading" class="select-col">
+            <input
+              type="checkbox"
+              :data-testid="`select-${row.id}`"
+              :checked="selected.has(Number(row.id))"
+              :disabled="row.status !== '待审核'"
+              @change="toggleSelect(Number(row.id))"
+            />
+          </td>
           <td v-for="column in meta.fields" :key="column">{{ row[column] ?? '—' }}</td>
           <td>{{ row.status }}</td>
           <td class="row-actions">
@@ -60,15 +95,55 @@
             >
               {{ action }}
             </button>
+            <button
+              v-if="isMeterReading"
+              class="link"
+              type="button"
+              :data-testid="`detail-${row.id}`"
+              @click="openReadingDetail(row)"
+            >
+              详情
+            </button>
+            <button
+              v-if="isEnergyUsage"
+              class="link"
+              type="button"
+              :data-testid="`basis-${row.id}`"
+              @click="openUsageBasis(row)"
+            >
+              依据
+            </button>
           </td>
         </tr>
         <tr v-if="!rows.length">
-          <td :colspan="meta.fields.length + 2" class="empty-state">
+          <td :colspan="tableColspan" class="empty-state">
             暂无{{ meta.name }}数据，可先登记{{ meta.entity }}
           </td>
         </tr>
       </tbody>
     </table>
+
+    <!-- 批量审核逐笔回执 -->
+    <section v-if="isMeterReading && batchReceipts.length" class="receipt-panel" data-testid="receipt-panel">
+      <h3>
+        批次 {{ lastBatchId }} 逐笔回执
+        <span class="receipt-summary">{{ batchMessage }}</span>
+      </h3>
+      <ul class="receipt-list">
+        <li
+          v-for="receipt in batchReceipts"
+          :key="receipt.entry_id"
+          class="receipt-item"
+          :data-result="receipt.result"
+          :data-testid="`receipt-${receipt.entry_id}`"
+        >
+          <span class="receipt-title">#{{ receipt.entry_id }} {{ receipt.仪表编号 }}</span>
+          <span class="receipt-result">{{ receiptLabel(receipt.result) }}</span>
+          <span v-if="receipt.用量 !== null" class="receipt-usage">用量 {{ receipt.用量 }} 度</span>
+          <span class="receipt-message">{{ receipt.message }}</span>
+        </li>
+      </ul>
+    </section>
 
     <div v-if="showCreate" class="modal-backdrop" data-testid="create-modal">
       <form class="modal" @submit.prevent="submitCreate">
@@ -84,6 +159,71 @@
           </button>
         </div>
       </form>
+    </div>
+
+    <!-- 抄表详情：批次回执与改值续办 -->
+    <div v-if="readingDetail" class="modal-backdrop" data-testid="reading-detail-modal">
+      <div class="modal">
+        <h3>抄表详情 #{{ readingDetail.id }}</h3>
+        <dl class="detail-grid">
+          <template v-for="field in meta.fields" :key="field">
+            <dt>{{ field }}</dt>
+            <dd>{{ readingDetail[field] ?? '—' }}</dd>
+          </template>
+          <dt>当前状态</dt>
+          <dd>{{ readingDetail.status }}</dd>
+          <dt>审核批次</dt>
+          <dd>{{ readingDetail['审核批次'] || '—' }}</dd>
+        </dl>
+
+        <div v-if="readingReceipt" class="receipt-in-detail" :data-result="readingReceipt.result">
+          <strong>批次回执：{{ receiptLabel(readingReceipt.result) }}</strong>
+          <p>{{ readingReceipt.message }}</p>
+          <p v-if="readingReceipt.用量 !== null">受理用量：{{ readingReceipt.用量 }} 度</p>
+        </div>
+        <p v-else class="page-desc">该抄表单尚未进入批量审核批次。</p>
+
+        <form v-if="canCorrect" class="correct-form" @submit.prevent="submitCorrect">
+          <label class="create-field">
+            <span>修正本次读数</span>
+            <input v-model="correctValue" data-testid="correct-value" required />
+          </label>
+          <button class="btn primary" data-testid="submit-correct" type="submit" :disabled="correcting">
+            {{ correcting ? '续办中…' : '沿原批项改值续办' }}
+          </button>
+        </form>
+
+        <div class="page-actions">
+          <button class="btn" type="button" @click="closeReadingDetail">关闭</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 能耗记录：签认依据与迟到异常跟进 -->
+    <div v-if="usageBasis" class="modal-backdrop" data-testid="usage-basis-modal">
+      <div class="modal">
+        <h3>能耗依据与跟进 #{{ usageBasis.id }}（{{ usageBasis['设备编号'] }}）</h3>
+        <h4 class="basis-heading">签认依据（受理后的抄表回执）</h4>
+        <ul v-if="basisList.length" class="basis-list">
+          <li v-for="(item, index) in basisList" :key="index">
+            批次 {{ item['批次'] }} · 抄表#{{ item['抄表ID'] }} ·
+            {{ item['上次读数'] }} → {{ item['本次读数'] }} · 用量 {{ item['用量'] }} 度
+          </li>
+        </ul>
+        <p v-else class="page-desc">签认时尚无受理抄表依据。</p>
+
+        <h4 class="basis-heading">迟到异常跟进（本期更正）</h4>
+        <ul v-if="followupList.length" class="basis-list">
+          <li v-for="(item, index) in followupList" :key="index">
+            [{{ item['状态'] }}] {{ item['异常标记'] }}（批次 {{ item['批次'] }}，{{ item['时间'] }}）
+          </li>
+        </ul>
+        <p v-else class="page-desc">暂无迟到异常跟进。</p>
+
+        <div class="page-actions">
+          <button class="btn" type="button" @click="usageBasis = null">关闭</button>
+        </div>
+      </div>
     </div>
 
     <!-- 跨模块数据流联动展示 -->
@@ -113,14 +253,18 @@
 import { computed, onMounted, ref } from 'vue'
 
 import {
+  batchReviewMeterReadings,
+  correctMeterReading,
   createEntry,
   downloadEntries,
+  fetchEntry,
+  fetchMeterBatch,
   listEntries,
   moduleMeta,
   runAction as applyAction,
 } from '@/api/backend-service'
 import { MODULES } from '@/data/modules'
-import type { EntryRow } from '@/data/types'
+import type { EntryRow, ReviewReceipt } from '@/data/types'
 
 // 跨模块数据流定义
 const DATA_FLOW_DEFS: Record<string, { key: string, name: string, desc: string, source: string, target: string }> = {
@@ -171,6 +315,153 @@ const dataFlows = computed(() =>
       targetLabel: MODULE_NAME_MAP[f.target] || f.target,
     })),
 )
+
+// ======== 仪表抄录：批量审核 ========
+const isMeterReading = computed(() => meta.key === 'meter_reading')
+const isEnergyUsage = computed(() => meta.key === 'energy_usage')
+const tableColspan = computed(() => meta.fields.length + 2 + (isMeterReading.value ? 1 : 0))
+
+const selected = ref<Set<number>>(new Set())
+const selectedIds = computed(() => [...selected.value])
+const batchSubmitting = ref(false)
+const batchReceipts = ref<ReviewReceipt[]>([])
+const batchMessage = ref('')
+const lastBatchId = ref('')
+const batchIdInput = ref(genBatchId())
+
+const pendingRows = computed(() => rows.value.filter((row) => row.status === '待审核'))
+const allPendingSelected = computed(
+  () => pendingRows.value.length > 0 && pendingRows.value.every((row) => selected.value.has(Number(row.id))),
+)
+
+function genBatchId(): string {
+  const stamp = new Date().toISOString().slice(0, 10).replace(/-/g, '')
+  return `BATCH-${stamp}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`
+}
+
+function regenBatchId() {
+  batchIdInput.value = genBatchId()
+}
+
+function toggleSelect(id: number) {
+  const next = new Set(selected.value)
+  if (next.has(id)) next.delete(id)
+  else next.add(id)
+  selected.value = next
+}
+
+function toggleSelectAll() {
+  const next = new Set(selected.value)
+  if (allPendingSelected.value) {
+    for (const row of pendingRows.value) next.delete(Number(row.id))
+  } else {
+    for (const row of pendingRows.value) next.add(Number(row.id))
+  }
+  selected.value = next
+}
+
+function receiptLabel(result: string): string {
+  if (result === 'accepted') return '已受理'
+  if (result === 'rejected') return '已拒绝'
+  return '重复提交'
+}
+
+async function submitBatchReview() {
+  const batchId = batchIdInput.value.trim()
+  if (!batchId) {
+    errorMessage.value = '请先填写批次号'
+    return
+  }
+  batchSubmitting.value = true
+  errorMessage.value = ''
+  try {
+    const result = await batchReviewMeterReadings(batchId, selectedIds.value)
+    if (!result.ok && !result.receipts.length) throw new Error(result.message)
+    batchReceipts.value = result.receipts
+    batchMessage.value = result.message
+    lastBatchId.value = result.batch_id
+    await reload()
+  } catch (error) {
+    errorMessage.value = error instanceof Error ? error.message : '批量审核失败'
+  } finally {
+    batchSubmitting.value = false
+  }
+}
+
+// ======== 抄表详情：批次回执与改值续办 ========
+const readingDetail = ref<EntryRow | null>(null)
+const readingReceipt = ref<ReviewReceipt | null>(null)
+const correctValue = ref('')
+const correcting = ref(false)
+const canCorrect = computed(
+  () => readingDetail.value?.status === '待审核' && readingReceipt.value?.result === 'rejected',
+)
+
+async function openReadingDetail(row: EntryRow) {
+  errorMessage.value = ''
+  try {
+    const entry = await fetchEntry(meta.key, Number(row.id))
+    readingDetail.value = entry
+    readingReceipt.value = null
+    correctValue.value = String(entry['本次读数'] ?? '')
+    const batchId = String(entry['审核批次'] ?? '')
+    if (batchId) {
+      try {
+        const batch = await fetchMeterBatch(batchId)
+        readingReceipt.value =
+          batch.receipts.find((item) => Number(item.entry_id) === Number(row.id)) ?? null
+      } catch {
+        readingReceipt.value = null
+      }
+    }
+  } catch (error) {
+    errorMessage.value = error instanceof Error ? error.message : '抄表详情读取失败'
+  }
+}
+
+function closeReadingDetail() {
+  readingDetail.value = null
+  readingReceipt.value = null
+}
+
+async function submitCorrect() {
+  if (!readingDetail.value) return
+  correcting.value = true
+  errorMessage.value = ''
+  try {
+    const result = await correctMeterReading(
+      Number(readingDetail.value.id),
+      { 本次读数: correctValue.value },
+    )
+    if (!result.ok) errorMessage.value = result.message
+    await openReadingDetail(readingDetail.value)
+    await reload()
+  } catch (error) {
+    errorMessage.value = error instanceof Error ? error.message : '改值续办失败'
+  } finally {
+    correcting.value = false
+  }
+}
+
+// ======== 能耗分析：签认依据与迟到异常跟进 ========
+const usageBasis = ref<EntryRow | null>(null)
+
+function listField(row: EntryRow, field: string): Record<string, unknown>[] {
+  const value = (row as Record<string, unknown>)[field]
+  return Array.isArray(value) ? (value as Record<string, unknown>[]) : []
+}
+
+const basisList = computed(() => (usageBasis.value ? listField(usageBasis.value, '签认依据') : []))
+const followupList = computed(() => (usageBasis.value ? listField(usageBasis.value, '异常跟进') : []))
+
+async function openUsageBasis(row: EntryRow) {
+  errorMessage.value = ''
+  try {
+    usageBasis.value = await fetchEntry(meta.key, Number(row.id))
+  } catch (error) {
+    errorMessage.value = error instanceof Error ? error.message : '能耗依据读取失败'
+  }
+}
 
 function resetFilters() {
   filters.value = {}
@@ -224,6 +515,11 @@ async function reload() {
     const payload = await listEntries(meta.key, filters.value)
     rows.value = payload.items
     total.value = payload.total
+    // 已不再是待审核的行自动退出勾选（已受理项不重复提交）
+    const pendingIds = new Set(
+      payload.items.filter((row) => row.status === '待审核').map((row) => Number(row.id)),
+    )
+    selected.value = new Set([...selected.value].filter((id) => pendingIds.has(id)))
   } catch (error) {
     errorMessage.value = error instanceof Error ? error.message : '业务列表读取失败'
   }
